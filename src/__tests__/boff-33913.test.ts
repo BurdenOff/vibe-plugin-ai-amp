@@ -108,6 +108,27 @@ describe("amp readiness", () => {
       }).ready,
     ).toBe(true);
   });
+
+  it("does not count a failed account check as signed in", async () => {
+    const { ampSignedIn } = await import("../index.js");
+    const h = host("0.0.1");
+    expect(
+      ampSignedIn({
+        ...h,
+        run: () => ({ exitCode: 2, stdout: "", stderr: "crash" }),
+      }),
+    ).toBe(false);
+    expect(
+      ampSignedIn({
+        ...h,
+        run: () => ({
+          exitCode: 0,
+          stdout: "me@example.com (active)",
+          stderr: "",
+        }),
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("amp prereq routes", () => {

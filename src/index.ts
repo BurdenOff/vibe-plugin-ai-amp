@@ -532,7 +532,12 @@ export function ampSignedIn(host: VendorCliEnv = hostEnv()): boolean {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) return false;
   const res = host.run([bin, "account", "list"], { timeoutMs: 15_000 });
-  return !/no saved accounts/i.test(`${res.stdout}\n${res.stderr}`);
+  // Only a clean answer that lists an account counts: when the check itself
+  // fails, `amp -x` would most likely wait for a browser sign-in instead.
+  return (
+    res.exitCode === 0 &&
+    !/no saved accounts/i.test(`${res.stdout}\n${res.stderr}`)
+  );
 }
 
 const SIGN_IN_STEP =
