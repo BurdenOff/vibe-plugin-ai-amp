@@ -454,6 +454,10 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
     nextStep:
       "Run `amp login` in a terminal, or give the agent AMP_API_KEY (an access token from ampcode.com > Settings).",
   },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
 ];
 
 /** How to install the CLI by hand. */
