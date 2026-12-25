@@ -274,7 +274,7 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      if (!ampSignedIn())
+      if (!ampSignedIn(hostEnv(), { cached: true }))
         throw new Error(
           `${DISPLAY} is not signed in. Next step: ${SIGN_IN_STEP}`,
         );
@@ -527,10 +527,35 @@ function installCli(): InstallOutcome {
  * Whether Amp can sign in without asking: AMP_API_KEY, or a saved account.
  * `amp -x` without either waits for a browser sign-in until the timeout.
  */
-export function ampSignedIn(host: VendorCliEnv = hostEnv()): boolean {
+/**
+ * A confirmed sign-in is remembered for five minutes per binary, so a busy
+ * session does not run `amp account list` before every prompt.
+ */
+const SIGNED_IN_TTL_MS = 5 * 60_000;
+const signedInAt = new Map<string, number>();
+
+export function ampSignedIn(
+  host: VendorCliEnv = hostEnv(),
+  opts: { cached?: boolean } = {},
+): boolean {
   if (host.env.AMP_API_KEY) return true;
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) return false;
+  const seen = signedInAt.get(bin);
+  if (opts.cached && seen !== undefined && Date.now() - seen < SIGNED_IN_TTL_MS)
+    return true;
+  const ok = ampAccountListed(host, bin);
+  if (ok) signedInAt.set(bin, Date.now());
+  else signedInAt.delete(bin);
+  return ok;
+}
+
+/** Forget remembered sign-ins (after `amp logout`, and in tests). */
+export function forgetAmpSignIn(): void {
+  signedInAt.clear();
+}
+
+function ampAccountListed(host: VendorCliEnv, bin: string): boolean {
   const res = host.run([bin, "account", "list"], { timeoutMs: 15_000 });
   // Only a clean answer that lists an account counts: when the check itself
   // fails, `amp -x` would most likely wait for a browser sign-in instead.

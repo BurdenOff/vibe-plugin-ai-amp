@@ -190,12 +190,33 @@ describe("amp prereq routes", () => {
 });
 
 describe("amp prompt errors", () => {
+  it("remembers a confirmed sign-in for the next prompt", async () => {
+    const { ampSignedIn, forgetAmpSignIn } = await import("../index.js");
+    forgetAmpSignIn();
+    let calls = 0;
+    const h = {
+      ...host("0.0.1"),
+      run: () => {
+        calls += 1;
+        return { exitCode: 0, stdout: "me@example.com", stderr: "" };
+      },
+    };
+    expect(ampSignedIn(h, { cached: true })).toBe(true);
+    expect(ampSignedIn(h, { cached: true })).toBe(true);
+    expect(calls).toBe(1);
+    expect(ampSignedIn(h)).toBe(true);
+    expect(calls).toBe(2);
+    forgetAmpSignIn();
+  });
+
   it("returns the answer of a successful run", async () => {
     const r = await sendWithFakeCli("echo answer");
     expect(r.content).toBe("answer");
   });
 
   it("raises a failed run as an error with the next step, even with output", async () => {
+    const { forgetAmpSignIn } = await import("../index.js");
+    forgetAmpSignIn();
     await expect(
       sendWithFakeCli("echo 'No saved accounts.'; exit 0"),
     ).rejects.toThrow("amp login");
