@@ -7,6 +7,18 @@
 
 import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  installNpmCli,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -148,25 +160,20 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "Amp";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["cli"];
-const CLI_INSTALL_COMMAND: string[] | null = [
-  "npm",
-  "install",
-  "-g",
-  "@sourcegraph/amp",
-];
+/** npm package of the Amp CLI (`@sourcegraph/amp` wraps it). */
+const CLI_NPM_PACKAGE = "@ampcode/cli";
 const CLI_INSTALL_KIND = "npm" as const;
 
 interface ManagedSession {
@@ -267,20 +274,29 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
+      if (!ampSignedIn())
+        throw new Error(
+          `${DISPLAY} is not signed in. Next step: ${SIGN_IN_STEP}`,
+        );
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (exitCode !== 0 || result.timedOut)
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -366,7 +382,7 @@ class ProviderImpl implements AIAgentProvider {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([cliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -403,6 +419,9 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -413,86 +432,142 @@ class ProviderImpl implements AIAgentProvider {
 
 // ── CLI Args Builder ─────────────────────────────────────────────────────
 
-function CLI_ARGS_FN(_config: AISessionConfig, prompt: string): string[] {
-  return ["--non-interactive", "--message", prompt];
+/**
+ * `amp -x` is Amp's execute mode: it runs the prompt and prints the last
+ * answer. The old `--non-interactive --message` flags do not exist.
+ */
+export function CLI_ARGS_FN(
+  _config: AISessionConfig,
+  prompt: string,
+): string[] {
+  return ["-x", prompt, "--no-ide", "--no-notifications", "--no-color"];
 }
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match:
+      /not (logged|signed) in|no saved accounts|AMP_API_KEY|unauthori[sz]ed|\b401\b/i,
+    nextStep:
+      "Run `amp login` in a terminal, or give the agent AMP_API_KEY (an access token from ampcode.com > Settings).",
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "bun add -g --trust @ampcode/cli   (or: curl -fsSL https://ampcode.com/install.sh | bash, or: npm install -g @sourcegraph/amp)";
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
+  return cliVersion(CLI_COMMAND);
 }
 
-function createPrereqsRoutes() {
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
+ * the next step when a prompt is sent.
+ */
+export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+} {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep: "Reinstall it with `vibe ai install amp`.",
+    };
+  }
+  if (!ampSignedIn(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${version} is installed but not signed in.`,
+      nextStep: SIGN_IN_STEP,
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version}`,
+  };
+}
+
+function installCli(): InstallOutcome {
+  // @ampcode/cli downloads its binary in an install script, which Bun and
+  // npm 11 skip for untrusted global packages.
+  return installNpmCli(CLI_NPM_PACKAGE, { trust: [CLI_NPM_PACKAGE] });
+}
+
+/**
+ * Whether Amp can sign in without asking: AMP_API_KEY, or a saved account.
+ * `amp -x` without either waits for a browser sign-in until the timeout.
+ */
+export function ampSignedIn(host: VendorCliEnv = hostEnv()): boolean {
+  if (host.env.AMP_API_KEY) return true;
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) return false;
+  const res = host.run([bin, "account", "list"], { timeoutMs: 15_000 });
+  return !/no saved accounts/i.test(`${res.stdout}\n${res.stderr}`);
+}
+
+const SIGN_IN_STEP =
+  "Run `amp login` in a terminal on this machine, or give the agent AMP_API_KEY (an access token from ampcode.com > Settings).";
+
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: CLI_INSTALL_KIND,
                 requiresSudo: false,
-                description: `${DISPLAY} CLI for CLI mode`,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      if (!CLI_INSTALL_COMMAND)
-        return {
+    .post("/install", async () => {
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
           ok: false,
-          installed: [],
-          pendingSudo: [],
-          errors: [
-            { name: CLI_COMMAND, message: `Install ${DISPLAY} CLI and retry.` },
-          ],
-        };
-      const proc = Bun.spawnSync(CLI_INSTALL_COMMAND, {
-        timeout: 120_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: CLI_COMMAND,
-            message:
-              proc.stderr.toString().trim() ||
-              `Run manually: ${CLI_INSTALL_COMMAND.join(" ")}`,
-          },
-        ],
-      };
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
+      }
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
