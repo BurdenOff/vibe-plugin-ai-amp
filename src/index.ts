@@ -274,7 +274,7 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
-      if (!ampSignedIn(hostEnv(), { cached: true }))
+      if (!(await ampSignedIn(hostEnv(), { cached: true })))
         throw new Error(
           `${DISPLAY} is not signed in. Next step: ${SIGN_IN_STEP}`,
         );
@@ -381,21 +381,12 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
+    if (!resolveCli(CLI_COMMAND))
       return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const version = await getCliVersion();
+    return version
+      ? { ok: true, message: `${DISPLAY} ${version}` }
+      : { ok: false, message: `${DISPLAY} not available` };
   }
 
   getCapabilities() {
@@ -466,7 +457,7 @@ const INSTALL_HINT =
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
+function getCliVersion(): Promise<string | null> {
   return cliVersion(CLI_COMMAND);
 }
 
@@ -475,13 +466,15 @@ function getCliVersion(): string | null {
  * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
  * the next step when a prompt is sent.
  */
-export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}> {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) {
     return {
@@ -491,7 +484,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = cliVersion(CLI_COMMAND, host);
+  const version = await cliVersion(CLI_COMMAND, host);
   if (!version) {
     return {
       installed: true,
@@ -500,7 +493,9 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: "Reinstall it with `vibe ai install amp`.",
     };
   }
-  if (!ampSignedIn(host)) {
+  // A confirmed sign-in is remembered, so opening the picker does not run
+  // `amp account list` every time; a missing one is checked again.
+  if (!(await ampSignedIn(host, { cached: true }))) {
     return {
       installed: true,
       ready: false,
@@ -517,7 +512,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
   };
 }
 
-function installCli(): InstallOutcome {
+function installCli(): Promise<InstallOutcome> {
   // @ampcode/cli downloads its binary in an install script, which Bun and
   // npm 11 skip for untrusted global packages.
   return installNpmCli(CLI_NPM_PACKAGE, { trust: [CLI_NPM_PACKAGE] });
@@ -534,17 +529,17 @@ function installCli(): InstallOutcome {
 const SIGNED_IN_TTL_MS = 5 * 60_000;
 const signedInAt = new Map<string, number>();
 
-export function ampSignedIn(
+export async function ampSignedIn(
   host: VendorCliEnv = hostEnv(),
   opts: { cached?: boolean } = {},
-): boolean {
+): Promise<boolean> {
   if (host.env.AMP_API_KEY) return true;
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) return false;
   const seen = signedInAt.get(bin);
   if (opts.cached && seen !== undefined && Date.now() - seen < SIGNED_IN_TTL_MS)
     return true;
-  const ok = ampAccountListed(host, bin);
+  const ok = await ampAccountListed(host, bin);
   if (ok) signedInAt.set(bin, Date.now());
   else signedInAt.delete(bin);
   return ok;
@@ -555,8 +550,11 @@ export function forgetAmpSignIn(): void {
   signedInAt.clear();
 }
 
-function ampAccountListed(host: VendorCliEnv, bin: string): boolean {
-  const res = host.run([bin, "account", "list"], { timeoutMs: 15_000 });
+async function ampAccountListed(
+  host: VendorCliEnv,
+  bin: string,
+): Promise<boolean> {
+  const res = await host.run([bin, "account", "list"], { timeoutMs: 15_000 });
   // Only a clean answer that lists an account counts: when the check itself
   // fails, `amp -x` would most likely wait for a browser sign-in instead.
   return (
@@ -570,11 +568,11 @@ const SIGN_IN_STEP =
 
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
-  version: () => string | null = getCliVersion,
+  version: () => string | null | Promise<string | null> = getCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -590,10 +588,10 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if (version())
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
       const outcome = await install();
-      if (outcome.ok && !version()) {
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,

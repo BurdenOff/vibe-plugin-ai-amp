@@ -71,23 +71,27 @@ describe("amp CLI arguments (BOFF-33913)", () => {
 });
 
 describe("amp readiness", () => {
-  it("is ready when the CLI runs", () => {
-    expect(providerReadiness(host("0.0.1798171249-g3ab116"))).toMatchObject({
+  it("is ready when the CLI runs", async () => {
+    expect(
+      await providerReadiness(host("0.0.1798171249-g3ab116")),
+    ).toMatchObject({
       installed: true,
       ready: true,
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install amp");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
   });
 
-  it("is not ready without a saved account or AMP_API_KEY", () => {
+  it("is not ready without a saved account or AMP_API_KEY", async () => {
+    const { forgetAmpSignIn } = await import("../index.js");
+    forgetAmpSignIn();
     const h = host("0.0.1");
     const noAccount = {
       ...h,
@@ -96,30 +100,34 @@ describe("amp readiness", () => {
           ? { exitCode: 0, stdout: "No saved accounts.", stderr: "" }
           : { exitCode: 0, stdout: "0.0.1", stderr: "" },
     };
-    expect(providerReadiness(noAccount)).toMatchObject({
+    expect(await providerReadiness(noAccount)).toMatchObject({
       installed: true,
       ready: false,
     });
-    expect(providerReadiness(noAccount).nextStep).toContain("amp login");
+    expect((await providerReadiness(noAccount)).nextStep).toContain(
+      "amp login",
+    );
     expect(
-      providerReadiness({
-        ...noAccount,
-        env: { ...noAccount.env, AMP_API_KEY: "k" },
-      }).ready,
+      (
+        await providerReadiness({
+          ...noAccount,
+          env: { ...noAccount.env, AMP_API_KEY: "k" },
+        })
+      ).ready,
     ).toBe(true);
   });
 
   it("does not count a failed account check as signed in", async () => {
-    const { ampSignedIn } = await import("../index.js");
+    const { ampSignedIn: signedIn } = await import("../index.js");
     const h = host("0.0.1");
     expect(
-      ampSignedIn({
+      await signedIn({
         ...h,
         run: () => ({ exitCode: 2, stdout: "", stderr: "crash" }),
       }),
     ).toBe(false);
     expect(
-      ampSignedIn({
+      await signedIn({
         ...h,
         run: () => ({
           exitCode: 0,
@@ -191,7 +199,8 @@ describe("amp prereq routes", () => {
 
 describe("amp prompt errors", () => {
   it("remembers a confirmed sign-in for the next prompt", async () => {
-    const { ampSignedIn, forgetAmpSignIn } = await import("../index.js");
+    const { ampSignedIn: signedIn, forgetAmpSignIn } =
+      await import("../index.js");
     forgetAmpSignIn();
     let calls = 0;
     const h = {
@@ -201,10 +210,10 @@ describe("amp prompt errors", () => {
         return { exitCode: 0, stdout: "me@example.com", stderr: "" };
       },
     };
-    expect(ampSignedIn(h, { cached: true })).toBe(true);
-    expect(ampSignedIn(h, { cached: true })).toBe(true);
+    expect(await signedIn(h, { cached: true })).toBe(true);
+    expect(await signedIn(h, { cached: true })).toBe(true);
     expect(calls).toBe(1);
-    expect(ampSignedIn(h)).toBe(true);
+    expect(await signedIn(h)).toBe(true);
     expect(calls).toBe(2);
     forgetAmpSignIn();
   });
