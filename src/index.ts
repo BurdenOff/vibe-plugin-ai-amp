@@ -278,9 +278,10 @@ class ProviderImpl implements AIAgentProvider {
         throw new Error(
           `${DISPLAY} is not signed in. Next step: ${SIGN_IN_STEP}`,
         );
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
+      const args = CLI_ARGS_FN(session.config);
       const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
+        stdin: fullPrompt,
         timeoutMs: PROMPT_TIMEOUT_MS,
       });
       const { stdout, stderr, exitCode } = result;
@@ -425,13 +426,14 @@ class ProviderImpl implements AIAgentProvider {
 
 /**
  * `amp -x` is Amp's execute mode: it runs the prompt and prints the last
- * answer. The old `--non-interactive --message` flags do not exist.
+ * answer. The old `--non-interactive --message` flags do not exist. Without
+ * a message argument `-x` reads the prompt from stdin; it comes last so no
+ * other argument can be taken as the message.
+ * The prompt goes on stdin (see runCliPrompt), never on the command line,
+ * where every local user could read it in the process list (BOFF-36880).
  */
-export function CLI_ARGS_FN(
-  _config: AISessionConfig,
-  prompt: string,
-): string[] {
-  return ["-x", prompt, "--no-ide", "--no-notifications", "--no-color"];
+export function CLI_ARGS_FN(_config: AISessionConfig): string[] {
+  return ["--no-ide", "--no-notifications", "--no-color", "-x"];
 }
 
 /** Longest a one-shot prompt may run before it is stopped. */
