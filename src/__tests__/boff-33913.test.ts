@@ -64,8 +64,8 @@ async function sendWithFakeCli(script: string) {
 
 describe("amp CLI arguments (BOFF-33913)", () => {
   it("uses execute mode instead of the old flags", () => {
-    const args = CLI_ARGS_FN({ name: "t", agentType: "amp" }, "hi");
-    expect(args.slice(0, 2)).toEqual(["-x", "hi"]);
+    const args = CLI_ARGS_FN({ name: "t", agentType: "amp" });
+    expect(args.at(-1)).toBe("-x");
     expect(args).not.toContain("--non-interactive");
   });
 });
